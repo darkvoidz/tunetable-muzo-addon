@@ -13,7 +13,7 @@ It is a small Cloudflare Worker that speaks TuneTable's addon protocol (`/manife
 
 ## Your key stays out of the code
 
-The Worker stores no key. Your Muzo key goes in the addon URL you paste into TuneTable:
+The Worker never stores your key. It goes in the addon URL you paste into TuneTable:
 
 ```
 https://tunetable-muzo.<your-subdomain>.workers.dev/<your muzo_live_ key>/manifest.json
@@ -58,7 +58,7 @@ The same Worker can run a Discord bot that hands out addon links. A `/muzo` comm
 - **Get my addon link** opens a private form. Members paste their Muzo key, the bot checks it with Muzo (a free call), and replies with their personal addon link. Only they see the reply.
 - **Host it myself** shows how to run this Worker on their own free Cloudflare account, for people who'd rather their key didn't pass through yours.
 
-Nothing is stored, and every reply is ephemeral: only the person who clicked sees it.
+Every reply is ephemeral: only the person who clicked sees it. Keys aren't stored; with [user counting](#anonymous-user-counting-optional) on, only an anonymous fingerprint is.
 
 To turn it on:
 
@@ -69,10 +69,34 @@ To turn it on:
    ```bash
    curl -X PUT "https://discord.com/api/v10/applications/<application id>/guilds/<server id>/commands" \
      -H "Authorization: Bot <bot token>" -H "Content-Type: application/json" \
-     -d '[{"name":"muzo","description":"Set up the Muzo Data addon for TuneTable","type":1}]'
+     -d '[{"name":"muzo","description":"Set up the Muzo Data addon for TuneTable","type":1},
+        {"name":"muzo-stats","description":"How many people use the Muzo addon","type":1,"default_member_permissions":"8"}]'
    ```
 
+   `/muzo-stats` is for server admins only, and needs [user counting](#anonymous-user-counting-optional) turned on.
+
 Without `DISCORD_PUBLIC_KEY`, the `/discord` path answers 503 and the addon works as before.
+
+## Anonymous user counting (optional)
+
+Shows how many different people use your Worker. Off unless you turn it on.
+
+**What's stored:** for each key that searches or streams successfully, a fingerprint (a SHA-256 hash of the key, from which the key can't be recovered), the day it was first seen, and which days it was active. Daily records expire after 8 days. The bot also records which fingerprints got a link from it. No keys, IP addresses or song names are stored.
+
+**What you see:**
+
+- unique users, ever
+- users active today and in the last 7 days
+- how many got a link from the Discord bot
+
+**To turn it on:**
+
+1. In Cloudflare, go to **Storage & Databases → Workers KV → Create**, and name it `tunetable-muzo-users`.
+2. Open your Worker → **Settings → Bindings → Add → KV namespace**. Set the variable name to `USERS` and pick that namespace.
+3. In **Settings → Variables and Secrets**, add a **Secret** named `STATS_TOKEN`. Its value is a long password of your choosing.
+4. Open `https://<your worker address>/stats?token=<your STATS_TOKEN>`. In Discord, server admins can also use `/muzo-stats`.
+
+It stays within Workers KV's free plan: each person is written about once a day, and each copy of the Worker remembers who it has already seen.
 
 ## What it costs
 

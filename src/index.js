@@ -13,6 +13,11 @@
  * TuneTable keeps that URL in its own storage and hides the path in its logs.
  * Someone who knows only the Worker's address cannot spend the key's credits.
  *
+ * Optional anonymous counting: with a KV namespace bound as USERS, the Worker
+ * keeps a one-way fingerprint (a SHA-256 hash) of each key that searches or
+ * streams successfully, so the owner can see how many people use it. Never the
+ * key itself. Without USERS, nothing is stored at all.
+ *
  * Credit cost per Muzo's docs: a search is 0.25 credit, a stream lookup is
  * 1 credit, and the audio itself is free. TuneTable caches both answers for
  * several minutes, so replaying a track does not cost again.
@@ -47,7 +52,8 @@ const MANIFEST = {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    if (url.pathname === "/discord") return discord(request, env, url);
+    if (url.pathname === "/discord") return discord(request, env, url, ctx);
+    if (url.pathname === "/stats") return statsPage(request, env, url);
 
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     if (request.method !== "GET" && request.method !== "HEAD") {
@@ -72,11 +78,18 @@ export default {
         case undefined:
         case "manifest.json":
           return json(MANIFEST);
-        case "search":
-          return await search(key, url.searchParams);
-        case "stream":
+        case "search": {
+          const res = await search(key, url.searchParams);
+          // An empty query never reaches Muzo, so it proves nothing about the key.
+          if ((url.searchParams.get("q") || "").trim()) ctx.waitUntil(countUser(env, key));
+          return res;
+        }
+        case "stream": {
           if (route.length !== 2) break;
-          return await stream(key, route[1], url.searchParams, ctx);
+          const res = await stream(key, route[1], url.searchParams, ctx);
+          if (res.ok) ctx.waitUntil(countUser(env, key));
+          return res;
+        }
       }
       return error(404, "No such endpoint");
     } catch (e) {
@@ -220,7 +233,7 @@ const BUTTON_SELF_HOST = "muzo:selfhost";
 const KEY_FORM = "muzo:keyform";
 const KEY_FIELD = "key";
 
-async function discord(request, env, url) {
+async function discord(request, env, url, ctx) {
   if (!env.DISCORD_PUBLIC_KEY) return error(503, "The Discord bot isn't set up on this Worker");
   if (request.method !== "POST") return error(405, "Discord sends POST");
 
@@ -237,14 +250,15 @@ async function discord(request, env, url) {
   switch (interaction.type) {
     case 1: // PING, sent by Discord when the endpoint is saved
       return discordReply({ type: 1 });
-    case 2: // the /muzo command
+    case 2: // a slash command
+      if (interaction.data.name === "muzo-stats") return statsCommand(interaction, env);
       return discordMessage(intro(), [linkButton(), selfHostButton()]);
     case 3: // a button
       if (interaction.data.custom_id === BUTTON_LINK) return keyForm();
       if (interaction.data.custom_id === BUTTON_SELF_HOST) return discordMessage(selfHostGuide());
       break;
     case 5: // the key form
-      if (interaction.data.custom_id === KEY_FORM) return addonLink(interaction, url);
+      if (interaction.data.custom_id === KEY_FORM) return addonLink(interaction, url, env, ctx);
       break;
   }
   return discordMessage("Sorry, I didn't understand that.");
@@ -260,7 +274,7 @@ function intro() {
   );
 }
 
-async function addonLink(interaction, url) {
+async function addonLink(interaction, url, env, ctx) {
   const field = interaction.data.components
     .flatMap((row) => row.components || [])
     .find((c) => c.custom_id === KEY_FIELD);
@@ -286,7 +300,10 @@ async function addonLink(interaction, url) {
         "Muzo Data says that key isn't valid. If you rolled it, copy the new one from <https://data.kouzu.in/console>.",
       );
     }
-    if (res.ok) checked = "✅ Muzo Data accepted your key.\n\n";
+    if (res.ok) {
+      checked = "✅ Muzo Data accepted your key.\n\n";
+      ctx.waitUntil(countBotLink(env, key));
+    }
   } catch (_) {
     // Muzo slow or down: hand out the link anyway, unchecked.
   }
@@ -380,6 +397,120 @@ function hexBytes(hex) {
   const clean = hex.trim();
   if (!/^(?:[0-9a-f]{2})+$/i.test(clean)) throw new Error("not hex");
   return new Uint8Array(clean.match(/../g).map((b) => parseInt(b, 16)));
+}
+
+// ── Anonymous user counting ────────────────────────────────────────────────
+//
+// Optional: on only when a KV namespace is bound to this Worker as USERS.
+// Stored, per key that has searched or streamed successfully:
+//   u:<fingerprint>              the day it was first seen (kept)
+//   d:<day>:<fingerprint>        it was active that day (expires after 8 days)
+//   b:<fingerprint>              it got a link from the Discord bot (kept)
+// A fingerprint is a SHA-256 hash of the key: the key can't be recovered from it.
+
+const DAY_TTL_SECONDS = 8 * 24 * 60 * 60;
+const ADMINISTRATOR = 8n;
+
+/** Fingerprints already recorded today by this copy of the Worker, to spare KV a read per request. */
+const seenToday = new Set();
+let seenDay = "";
+
+async function fingerprint(key) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("tunetable-muzo/v1:" + key));
+  return [...new Uint8Array(digest)].slice(0, 16).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function today(offsetDays = 0) {
+  return new Date(Date.now() - offsetDays * 86_400_000).toISOString().slice(0, 10);
+}
+
+async function countUser(env, key) {
+  if (!env.USERS) return;
+  try {
+    const day = today();
+    if (day !== seenDay) {
+      seenDay = day;
+      seenToday.clear();
+    }
+    const fp = await fingerprint(key);
+    if (seenToday.has(fp)) return;
+    seenToday.add(fp);
+
+    const dayKey = `d:${day}:${fp}`;
+    if (await env.USERS.get(dayKey)) return;
+    await env.USERS.put(dayKey, "1", { expirationTtl: DAY_TTL_SECONDS });
+    if (!(await env.USERS.get(`u:${fp}`))) await env.USERS.put(`u:${fp}`, day);
+  } catch (_) {
+    // Counting must never break playback.
+  }
+}
+
+async function countBotLink(env, key) {
+  if (!env.USERS) return;
+  try {
+    const fp = await fingerprint(key);
+    if (!(await env.USERS.get(`b:${fp}`))) await env.USERS.put(`b:${fp}`, today());
+  } catch (_) {}
+}
+
+async function listNames(env, prefix) {
+  const names = [];
+  let cursor;
+  do {
+    const page = await env.USERS.list({ prefix, cursor });
+    for (const k of page.keys) names.push(k.name);
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+  return names;
+}
+
+async function collectStats(env) {
+  const [users, todayNames, botLinks] = await Promise.all([
+    listNames(env, "u:"),
+    listNames(env, `d:${today()}:`),
+    listNames(env, "b:"),
+  ]);
+  const week = new Set();
+  const days = await Promise.all([...Array(7).keys()].map((i) => listNames(env, `d:${today(i)}:`)));
+  for (const names of days) for (const name of names) week.add(name.slice(name.lastIndexOf(":") + 1));
+  return { totalUsers: users.length, activeToday: todayNames.length, active7Days: week.size, botLinks: botLinks.length };
+}
+
+function statsText(s) {
+  return (
+    `Unique users, ever: ${s.totalUsers}\n` +
+    `Active today (UTC): ${s.activeToday}\n` +
+    `Active in the last 7 days: ${s.active7Days}\n` +
+    `Got a link from the Discord bot: ${s.botLinks}`
+  );
+}
+
+async function statsPage(request, env, url) {
+  if (!env.USERS || !env.STATS_TOKEN) return error(503, "User counting isn't set up on this Worker");
+  const given = url.searchParams.get("token") || "";
+  if (!(await sameSecret(given, env.STATS_TOKEN))) return error(401, "Wrong or missing token");
+  return text(statsText(await collectStats(env)) + "\n");
+}
+
+async function statsCommand(interaction, env) {
+  const permissions = BigInt((interaction.member && interaction.member.permissions) || 0);
+  if ((permissions & ADMINISTRATOR) === 0n) return discordMessage("Only server admins can see the stats.");
+  if (!env.USERS) return discordMessage("User counting isn't set up on this Worker.");
+  try {
+    return discordMessage("**Muzo addon users**\n" + statsText(await collectStats(env)));
+  } catch (_) {
+    return discordMessage("Couldn't read the stats just now. Try again in a minute.");
+  }
+}
+
+/** Compares two secrets by their hashes, so the time taken says nothing about where they differ. */
+async function sameSecret(a, b) {
+  const enc = new TextEncoder();
+  const [x, y] = await Promise.all([a, b].map((v) => crypto.subtle.digest("SHA-256", enc.encode(v))));
+  const p = new Uint8Array(x), q = new Uint8Array(y);
+  let diff = 0;
+  for (let i = 0; i < p.length; i++) diff |= p[i] ^ q[i];
+  return diff === 0;
 }
 
 // ── Responses ──────────────────────────────────────────────────────────────
