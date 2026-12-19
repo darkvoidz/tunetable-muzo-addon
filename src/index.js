@@ -304,10 +304,11 @@ async function addonLink(interaction, url) {
 function selfHostGuide() {
   return (
     "**Host the addon on your own Cloudflare account** (free, about 5 minutes)\n" +
-    "Your key then only passes through a Worker you run.\n\n" +
+    "Your key then only passes through a Worker you run.\n" +
+    "Full guide: <" + REPO_URL + "#host-it-yourself>\n\n" +
     "1. Sign up at <https://dash.cloudflare.com/sign-up>. It's free, and you don't need a website or domain.\n" +
     "2. Go to **Workers & Pages → Create → Create Worker**, name it (for example `tunetable-muzo`) and click **Deploy**.\n" +
-    "3. Click **Edit code**, replace everything with `src/index.js` from <" + REPO_URL + "> and click **Deploy** again.\n" +
+    "3. Click **Edit code**, replace everything with the code from <" + REPO_URL + "/blob/main/src/index.js> and click **Deploy** again.\n" +
     "4. Leave **Protect with Cloudflare Access** off, or TuneTable can't reach it.\n" +
     "5. In TuneTable, add the addon as:\n" +
     "```\nhttps://<your worker address>/<your muzo_live_ key>/manifest.json\n```\n" +
