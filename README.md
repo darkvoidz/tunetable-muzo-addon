@@ -6,6 +6,11 @@ Plays songs in TuneTable from [Muzo Data](https://data.kouzu.in/docs): true loss
 
 It is a small Cloudflare Worker that speaks TuneTable's addon protocol (`/manifest.json`, `/search`, `/stream/{id}`) and answers from the Muzo Data API.
 
+## Two ways to use it
+
+- **Use the shared one.** Join the [TuneTable Discord](https://discord.gg/cfGtCUpfHn), open **#addons** and press **Get my addon link**. Paste your Muzo key and you get your personal addon link, visible only to you.
+- **[Host it yourself](#host-it-yourself)** on your own free Cloudflare account, in about 5 minutes. Your key then only passes through a Worker you run.
+
 ## Your key stays out of the code
 
 The Worker stores no key. Your Muzo key goes in the addon URL you paste into TuneTable:
@@ -16,11 +21,18 @@ https://tunetable-muzo.<your-subdomain>.workers.dev/<your muzo_live_ key>/manife
 
 Someone who knows only the Worker's address can't spend your credits. Don't commit your key, and don't post the full addon URL anywhere public.
 
-## Deploy (free Cloudflare account)
+## Host it yourself
 
-**In the browser:** in the Cloudflare dashboard, go to Workers & Pages → Create → Create Worker. Name it, click Deploy, then Edit code. Replace the code with [`src/index.js`](src/index.js) and click Deploy again. Leave "Protect with Cloudflare Access" off, or TuneTable can't reach it.
+Free, about 5 minutes, no website or domain needed.
 
-**From the command line:**
+**In the browser:**
+
+1. Sign up at [dash.cloudflare.com/sign-up](https://dash.cloudflare.com/sign-up). It's free and doesn't ask for a card.
+2. Go to **Workers & Pages → Create → Create Worker**. Name it, for example `tunetable-muzo`, and click **Deploy**.
+3. Click **Edit code**, replace everything with [`src/index.js`](src/index.js) and click **Deploy** again.
+4. Leave **Protect with Cloudflare Access** off, or TuneTable can't reach it.
+
+**Or from the command line:**
 
 ```bash
 npm install
@@ -28,7 +40,9 @@ npx wrangler login
 npm run deploy
 ```
 
-Either way you get the Worker's address, for example `https://tunetable-muzo.yourname.workers.dev`.
+Either way you get the Worker's address, for example `https://tunetable-muzo.yourname.workers.dev`. Opening it in a browser should say "Muzo Data addon for TuneTable". Cloudflare's free plan allows 100,000 requests a day, far more than one person needs.
+
+To update it later, paste the new `src/index.js` into **Edit code** and click **Deploy**. The address stays the same.
 
 ## Add it in TuneTable
 
