@@ -46,12 +46,14 @@ const MANIFEST = {
 
 export default {
   async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (url.pathname === "/discord") return discord(request, env, url);
+
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     if (request.method !== "GET" && request.method !== "HEAD") {
       return error(405, "Only GET is supported");
     }
 
-    const url = new URL(request.url);
     const segments = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
     const [key, ...route] = segments;
 
@@ -198,6 +200,185 @@ async function muzo(key, path, query) {
     default:
       throw new MuzoError(502, message || `Muzo Data answered ${res.status}`);
   }
+}
+
+// ── Discord bot ────────────────────────────────────────────────────────────
+//
+// Optional. Discord sends its interactions (the /muzo command, button clicks
+// and the key form) to https://<worker>/discord. Every reply is ephemeral:
+// only the person who clicked sees it, so a key pasted into the form never
+// appears in a channel. Nothing is stored.
+//
+// Needs one variable on the Worker: DISCORD_PUBLIC_KEY, the bot's public key
+// from the Discord Developer Portal. Without it, /discord answers 503 and the
+// addon works as before.
+
+const REPO_URL = "https://github.com/darkvoidz/tunetable-muzo-addon";
+const EPHEMERAL = 64;
+const BUTTON_LINK = "muzo:link";
+const BUTTON_SELF_HOST = "muzo:selfhost";
+const KEY_FORM = "muzo:keyform";
+const KEY_FIELD = "key";
+
+async function discord(request, env, url) {
+  if (!env.DISCORD_PUBLIC_KEY) return error(503, "The Discord bot isn't set up on this Worker");
+  if (request.method !== "POST") return error(405, "Discord sends POST");
+
+  const body = await request.text();
+  const valid = await verifyDiscord(
+    env.DISCORD_PUBLIC_KEY,
+    request.headers.get("X-Signature-Ed25519"),
+    request.headers.get("X-Signature-Timestamp"),
+    body,
+  );
+  if (!valid) return new Response("Bad request signature", { status: 401 });
+
+  const interaction = JSON.parse(body);
+  switch (interaction.type) {
+    case 1: // PING, sent by Discord when the endpoint is saved
+      return discordReply({ type: 1 });
+    case 2: // the /muzo command
+      return discordMessage(intro(), [linkButton(), selfHostButton()]);
+    case 3: // a button
+      if (interaction.data.custom_id === BUTTON_LINK) return keyForm();
+      if (interaction.data.custom_id === BUTTON_SELF_HOST) return discordMessage(selfHostGuide());
+      break;
+    case 5: // the key form
+      if (interaction.data.custom_id === KEY_FORM) return addonLink(interaction, url);
+      break;
+  }
+  return discordMessage("Sorry, I didn't understand that.");
+}
+
+function intro() {
+  return (
+    "**Muzo Data addon for TuneTable**\n" +
+    "Lossless FLAC, or AAC 320 kbps when there's no FLAC.\n\n" +
+    "1. Make a free account at <https://data.kouzu.in> and copy your key (it starts with `muzo_live_`).\n" +
+    "2. Press **Get my addon link** and paste it. Only you will see the answer.\n\n" +
+    "Prefer not to send your key through this server's Worker? Press **Host it myself**."
+  );
+}
+
+async function addonLink(interaction, url) {
+  const field = interaction.data.components
+    .flatMap((row) => row.components || [])
+    .find((c) => c.custom_id === KEY_FIELD);
+  const key = ((field && field.value) || "").trim();
+
+  if (!KEY_PATTERN.test(key)) {
+    return discordMessage(
+      "That doesn't look like a Muzo key. It starts with `muzo_live_` followed by 48 letters and numbers. " +
+        "Copy it again from <https://data.kouzu.in/console>.",
+    );
+  }
+
+  // Free, and the one Muzo call that checks a key. Given a short deadline,
+  // because Discord waits only three seconds for an answer.
+  let checked = "";
+  try {
+    const res = await fetch(`${MUZO}/user/usage`, {
+      headers: { "X-API-Key": key },
+      signal: AbortSignal.timeout(2000),
+    });
+    if (res.status === 401 || res.status === 403) {
+      return discordMessage(
+        "Muzo Data says that key isn't valid. If you rolled it, copy the new one from <https://data.kouzu.in/console>.",
+      );
+    }
+    if (res.ok) checked = "✅ Muzo Data accepted your key.\n\n";
+  } catch (_) {
+    // Muzo slow or down: hand out the link anyway, unchecked.
+  }
+
+  return discordMessage(
+    checked +
+      "**Your addon link.** In TuneTable, go to **Sources → Add a source** and paste:\n" +
+      "```\n" + `${url.origin}/${key}/manifest.json` + "\n```\n" +
+      "Then set the addon's quality to **Lossless (FLAC)**.\n\n" +
+      "⚠️ This link contains your key. Don't share it with anyone or post it anywhere. " +
+      "If it leaks, roll the key on Muzo's site and press **Get my addon link** again.",
+  );
+}
+
+function selfHostGuide() {
+  return (
+    "**Host the addon on your own Cloudflare account** (free, about 5 minutes)\n" +
+    "Your key then only passes through a Worker you run.\n\n" +
+    "1. Sign up at <https://dash.cloudflare.com/sign-up>. It's free, and you don't need a website or domain.\n" +
+    "2. Go to **Workers & Pages → Create → Create Worker**, name it (for example `tunetable-muzo`) and click **Deploy**.\n" +
+    "3. Click **Edit code**, replace everything with `src/index.js` from <" + REPO_URL + "> and click **Deploy** again.\n" +
+    "4. Leave **Protect with Cloudflare Access** off, or TuneTable can't reach it.\n" +
+    "5. In TuneTable, add the addon as:\n" +
+    "```\nhttps://<your worker address>/<your muzo_live_ key>/manifest.json\n```\n" +
+    "Cloudflare's free plan allows 100,000 requests a day, far more than one person needs."
+  );
+}
+
+function keyForm() {
+  return discordReply({
+    type: 9, // MODAL
+    data: {
+      custom_id: KEY_FORM,
+      title: "Get my addon link",
+      components: [
+        {
+          type: 1,
+          components: [
+            {
+              type: 4, // text input
+              custom_id: KEY_FIELD,
+              label: "Your Muzo Data key",
+              style: 1,
+              min_length: 58,
+              max_length: 58,
+              required: true,
+              placeholder: "muzo_live_…",
+            },
+          ],
+        },
+      ],
+    },
+  });
+}
+
+function linkButton() {
+  return { type: 2, style: 1, label: "Get my addon link", custom_id: BUTTON_LINK };
+}
+
+function selfHostButton() {
+  return { type: 2, style: 2, label: "Host it myself", custom_id: BUTTON_SELF_HOST };
+}
+
+function discordMessage(content, buttons) {
+  const data = { content, flags: EPHEMERAL, allowed_mentions: { parse: [] } };
+  if (buttons) data.components = [{ type: 1, components: buttons }];
+  return discordReply({ type: 4, data });
+}
+
+function discordReply(body) {
+  return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+}
+
+async function verifyDiscord(publicKeyHex, signatureHex, timestamp, body) {
+  if (!signatureHex || !timestamp) return false;
+  try {
+    const key = await crypto.subtle.importKey("raw", hexBytes(publicKeyHex), { name: "Ed25519" }, false, ["verify"]);
+    return await crypto.subtle.verify(
+      { name: "Ed25519" },
+      key,
+      hexBytes(signatureHex),
+      new TextEncoder().encode(timestamp + body),
+    );
+  } catch (_) {
+    return false;
+  }
+}
+
+function hexBytes(hex) {
+  const clean = hex.trim();
+  if (!/^(?:[0-9a-f]{2})+$/i.test(clean)) throw new Error("not hex");
+  return new Uint8Array(clean.match(/../g).map((b) => parseInt(b, 16)));
 }
 
 // ── Responses ──────────────────────────────────────────────────────────────

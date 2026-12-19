@@ -37,6 +37,29 @@ Either way you get the Worker's address, for example `https://tunetable-muzo.you
 3. Paste `https://<worker address>/<your key>/manifest.json`.
 4. Choose **Lossless (FLAC)** or **High (AAC 320 kbps)** in the addon's quality setting.
 
+## Discord bot (optional)
+
+The same Worker can run a Discord bot that hands out addon links. A `/muzo` command shows two buttons:
+
+- **Get my addon link** opens a private form. Members paste their Muzo key, the bot checks it with Muzo (a free call), and replies with their personal addon link. Only they see the reply.
+- **Host it myself** shows how to run this Worker on their own free Cloudflare account, for people who'd rather their key didn't pass through yours.
+
+Nothing is stored, and every reply is ephemeral: only the person who clicked sees it.
+
+To turn it on:
+
+1. In the [Discord Developer Portal](https://discord.com/developers/applications), open your application and copy its **Public Key**.
+2. In Cloudflare, open your Worker → **Settings → Variables and Secrets**, and add a variable named `DISCORD_PUBLIC_KEY` with that value.
+3. Back in the Developer Portal, set **Interactions Endpoint URL** to `https://<your worker address>/discord` and save. Discord checks the address before it saves.
+4. Register the `/muzo` command for your server:
+   ```bash
+   curl -X PUT "https://discord.com/api/v10/applications/<application id>/guilds/<server id>/commands" \
+     -H "Authorization: Bot <bot token>" -H "Content-Type: application/json" \
+     -d '[{"name":"muzo","description":"Set up the Muzo Data addon for TuneTable","type":1}]'
+   ```
+
+Without `DISCORD_PUBLIC_KEY`, the `/discord` path answers 503 and the addon works as before.
+
 ## What it costs
 
 Muzo's free tier gives 100 credits a day, reset at 00:00 UTC.
